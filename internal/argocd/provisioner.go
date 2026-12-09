@@ -366,7 +366,7 @@ func (p *Provisioner) applyOCIRepository(ctx context.Context, version apiv1alpha
 	_, err := controllerutil.CreateOrUpdate(ctx, p.platformClient, repo, func() error {
 		setManagedByValue(repo, managedByArgoCDValue)
 		repo.Spec = sourcev1.OCIRepositorySpec{
-			Interval: metav1.Duration{Duration: p.pollInterval},
+			Interval: &metav1.Duration{Duration: p.pollInterval},
 			URL:      *version.ChartURL,
 			Reference: &sourcev1.OCIRepositoryRef{
 				Tag: version.ChartVersion,
@@ -449,7 +449,7 @@ func (p *Provisioner) applyReloaderOCIRepository(ctx context.Context) error {
 	_, err := controllerutil.CreateOrUpdate(ctx, p.platformClient, repo, func() error {
 		setManagedByValue(repo, managedByReloaderValue)
 		repo.Spec = sourcev1.OCIRepositorySpec{
-			Interval: metav1.Duration{Duration: p.pollInterval},
+			Interval: &metav1.Duration{Duration: p.pollInterval},
 			URL:      p.reloader.ChartURL,
 			Reference: &sourcev1.OCIRepositoryRef{
 				Tag: p.reloader.ChartVersion,
