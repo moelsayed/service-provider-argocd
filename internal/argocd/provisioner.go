@@ -245,24 +245,33 @@ func (p *Provisioner) Ready(ctx context.Context) (Readiness, string, error) {
 		return readiness, message, nil
 	}
 
+	readiness, message := helmReleaseReadiness(hr, repo)
+	return readiness, message, nil
+}
+
+// helmReleaseReadiness resolves the HelmRelease's readiness, accounting for the
+// chart-version catch-up described on Ready: a Ready or Stalled condition can
+// still belong to the previous chart until helm-controller has attempted the
+// OCIRepository's current artifact.
+func helmReleaseReadiness(hr *helmv2.HelmRelease, repo *sourcev1.OCIRepository) (Readiness, string) {
 	readiness, message := fluxReadiness(hr, "HelmRelease")
 	if readiness == ReadinessPending {
-		return readiness, message, nil
+		return readiness, message
 	}
 	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
 	if readiness == ReadinessStalled && hr.Status.LastAttemptedRevisionDigest == "" {
-		return readiness, message, nil
+		return readiness, message
 	}
 	// Without an artifact there is nothing newer to catch up to, so the HelmRelease's own state stands.
 	if repo.Status.Artifact != nil && !attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, repo.Status.Artifact.Revision) {
-		message := "Waiting for Flux to apply the current chart"
+		msg := "Waiting for Flux to apply the current chart"
 		// Keep Flux's own error, e.g. a failure before helm-controller recorded the current artifact.
 		if ready := conditions.Get(hr, fluxmeta.ReadyCondition); ready != nil && ready.Status == metav1.ConditionFalse && ready.Message != "" {
-			message += ": " + ready.Message
+			msg += ": " + ready.Message
 		}
-		return ReadinessPending, message, nil
+		return ReadinessPending, msg
 	}
-	return readiness, message, nil
+	return readiness, message
 }
 
 // fluxReadiness maps a Flux object's conditions to a Readiness. Flux stamps the
