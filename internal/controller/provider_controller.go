@@ -142,7 +142,7 @@ func (r *ArgoCDReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.
 	return r.reconcileEndpoint(ctx, provisioner, obj)
 }
 
-// waitForInstall sets the status of the ArgoCD object while its HelmRelease isn't ready and reports
+// waitForInstall sets the status of the ArgoCD object while its OCIRepository or HelmRelease isn't ready and reports
 // whether CreateOrUpdate has to stop here, with the result to return.
 func waitForInstall(obj *apiv1alpha1.ArgoCD, readiness argocd.Readiness, message string) (ctrl.Result, bool) {
 	switch readiness {

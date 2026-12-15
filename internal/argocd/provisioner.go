@@ -201,7 +201,7 @@ func (p *Provisioner) removeReloaderResources(ctx context.Context) error {
 	return nil
 }
 
-// Readiness is the state of the ArgoCD HelmRelease as reported by Ready.
+// Readiness is the state of the ArgoCD OCIRepository and HelmRelease as reported by Ready.
 type Readiness string
 
 const (
@@ -209,7 +209,8 @@ const (
 	ReadinessPending Readiness = "Pending"
 	// ReadinessReady means ArgoCD has been installed on the MCP for the current spec.
 	ReadinessReady Readiness = "Ready"
-	// ReadinessStalled means Flux has stopped retrying; the HelmRelease won't become ready without a change.
+	// ReadinessStalled means Flux has stopped retrying; the OCIRepository or the HelmRelease won't become
+	// ready without a change.
 	ReadinessStalled Readiness = "Stalled"
 )
 
@@ -234,7 +235,7 @@ func (p *Provisioner) Ready(ctx context.Context) (Readiness, string, error) {
 	repo := &sourcev1.OCIRepository{}
 	err := p.platformClient.Get(ctx, client.ObjectKey{Name: ociRepositoryName, Namespace: p.tenantNamespace}, repo)
 	if apierrors.IsNotFound(err) {
-		// Install creates it on every reconcile, so this only happens while it is being recreated.
+		// Install creates it on every reconcile, so this only happens if it was deleted since Install applied it.
 		return ReadinessPending, "Waiting for the OCIRepository to be created", nil
 	}
 	if err != nil {
@@ -248,9 +249,18 @@ func (p *Provisioner) Ready(ctx context.Context) (Readiness, string, error) {
 	if readiness == ReadinessPending {
 		return readiness, message, nil
 	}
+	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
+	if readiness == ReadinessStalled && hr.Status.LastAttemptedRevisionDigest == "" {
+		return readiness, message, nil
+	}
 	// Without an artifact there is nothing newer to catch up to, so the HelmRelease's own state stands.
-	if repo.Status.Artifact != nil && hr.Status.LastAttemptedRevisionDigest != artifactDigest(repo.Status.Artifact.Revision) {
-		return ReadinessPending, "Waiting for Flux to apply the current chart", nil
+	if repo.Status.Artifact != nil && !attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, repo.Status.Artifact.Revision) {
+		message := "Waiting for Flux to apply the current chart"
+		// Keep Flux's own error, e.g. a failure before helm-controller recorded the current artifact.
+		if ready := conditions.Get(hr, fluxmeta.ReadyCondition); ready != nil && ready.Status == metav1.ConditionFalse && ready.Message != "" {
+			message += ": " + ready.Message
+		}
+		return ReadinessPending, message, nil
 	}
 	return readiness, message, nil
 }
@@ -275,13 +285,19 @@ func fluxReadiness(obj conditions.Getter, kind string) (Readiness, string) {
 }
 
 // artifactDigest returns the digest part of an OCIRepository artifact revision,
-// which is either "<tag>@<digest>" or "<digest>". helm-controller stores the same
-// value as lastAttemptedRevisionDigest.
+// which is either "<tag>@<digest>" or "<digest>".
 func artifactDigest(revision string) string {
 	if _, digest, found := strings.Cut(revision, "@"); found {
 		return digest
 	}
 	return revision
+}
+
+// attemptedArtifact reports whether a HelmRelease's lastAttemptedRevisionDigest refers to the OCIRepository
+// artifact revision. helm-controller records only the digest part of "<tag>@<digest>" for a semver tag and the
+// whole revision for any other tag (mutateChartWithSourceRevision).
+func attemptedArtifact(lastAttemptedRevisionDigest, revision string) bool {
+	return lastAttemptedRevisionDigest == revision || lastAttemptedRevisionDigest == artifactDigest(revision)
 }
 
 // Uninstall deletes the Flux resources. Deleting the HelmRelease triggers Flux

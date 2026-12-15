@@ -780,10 +780,33 @@ func TestProvisionerReady(t *testing.T) {
 			wantMessage: "Waiting for Flux to apply the current chart",
 		},
 		{
-			name:        "stalled on the previous chart",
+			name:        "stalled on the previous chart carries the Ready message",
 			conditions:  stalledConditions,
 			hrDigest:    previousDigest,
 			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "Waiting for Flux to apply the current chart: install failed",
+		},
+		{
+			name:        "stalled before any attempt",
+			conditions:  stalledConditions,
+			hrDigest:    "",
+			ociRevision: currentRevision,
+			want:        ReadinessStalled,
+			wantMessage: "install retries exhausted",
+		},
+		{
+			name:        "ready for a non-semver tag",
+			conditions:  readyConditions,
+			hrDigest:    "latest@" + currentDigest,
+			ociRevision: "latest@" + currentDigest,
+			want:        ReadinessReady,
+		},
+		{
+			name:        "ready for the previous chart of a non-semver tag",
+			conditions:  readyConditions,
+			hrDigest:    "latest@" + previousDigest,
+			ociRevision: "latest@" + currentDigest,
 			want:        ReadinessPending,
 			wantMessage: "Waiting for Flux to apply the current chart",
 		},
@@ -889,6 +912,24 @@ func TestArtifactDigest(t *testing.T) {
 	} {
 		if got := artifactDigest(revision); got != want {
 			t.Errorf("artifactDigest(%q): got %q, want %q", revision, got, want)
+		}
+	}
+}
+
+func TestAttemptedArtifact(t *testing.T) {
+	tests := []struct {
+		lastAttempted, revision string
+		want                    bool
+	}{
+		{"sha256:a", "9.1.0@sha256:a", true},
+		{"latest@sha256:a", "latest@sha256:a", true},
+		{"sha256:a", "sha256:a", true},
+		{"sha256:b", "latest@sha256:a", false},
+		{"sha256:b", "9.1.0@sha256:a", false},
+	}
+	for _, tc := range tests {
+		if got := attemptedArtifact(tc.lastAttempted, tc.revision); got != tc.want {
+			t.Errorf("attemptedArtifact(%q, %q): got %t, want %t", tc.lastAttempted, tc.revision, got, tc.want)
 		}
 	}
 }
