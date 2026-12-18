@@ -716,6 +716,25 @@ func TestProvisionerReady(t *testing.T) {
 		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "install failed"},
 		{Type: fluxmeta.StalledCondition, Status: metav1.ConditionTrue, Message: "install retries exhausted"},
 	}
+	// The condition sets below are what Flux leaves on the objects. A failure without stalling keeps
+	// Reconciling=True; only Ready tells busy (Unknown) from failed (False).
+	hrInstallFailedConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: helmv2.InstallFailedReason, Message: "install failed"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason},
+	}
+	hrRESTClientErrorConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "RESTClientError", Message: "failed to get kubeconfig"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason, Message: "Fulfilling prerequisites"},
+	}
+	hrBusyConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: fluxmeta.ProgressingReason, Message: "Running 'upgrade' action"},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason},
+	}
+	ociFetchFailedConditions := []metav1.Condition{
+		{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: sourcev1.ReadOperationFailedReason, Message: "tag not found"},
+		{Type: sourcev1.FetchFailedCondition, Status: metav1.ConditionTrue, Reason: sourcev1.ReadOperationFailedReason},
+		{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason},
+	}
 	tests := []struct {
 		name        string
 		generation  int64
@@ -727,11 +746,13 @@ func TestProvisionerReady(t *testing.T) {
 		ociConds    []metav1.Condition // nil: Ready=True for generation 0
 		want        Readiness
 		wantMessage string
+		wantWorking bool
 	}{
 		{
 			name:        "no conditions",
 			want:        ReadinessPending,
 			wantMessage: "HelmRelease has not reported readiness yet",
+			wantWorking: true,
 		},
 		{
 			name:        "ready",
@@ -741,10 +762,14 @@ func TestProvisionerReady(t *testing.T) {
 			want:        ReadinessReady,
 		},
 		{
-			name:        "not ready carries message",
-			conditions:  []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "install failed"}},
+			// helm-controller may have failed on the current chart before recording its digest.
+			name:        "failure with the previous chart's digest is not working",
+			conditions:  hrRESTClientErrorConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
 			want:        ReadinessPending,
-			wantMessage: "install failed",
+			wantMessage: "failed to get kubeconfig",
+			wantWorking: false,
 		},
 		{
 			name:        "stalled carries stalled message",
@@ -755,11 +780,42 @@ func TestProvisionerReady(t *testing.T) {
 			wantMessage: "install retries exhausted",
 		},
 		{
+			// helm-controller after an install failure with retries left: Reconciling stays True.
+			name:        "helm release install failure keeps reconciling but is not working",
+			conditions:  hrInstallFailedConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "install failed",
+			wantWorking: false,
+		},
+		{
+			// helm-controller's end state after a prerequisite failure: it marks Reconciling at the start of
+			// the reconcile and doesn't remove it when it fails.
+			name:        "helm release client error keeps reconciling but is not working",
+			conditions:  hrRESTClientErrorConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "failed to get kubeconfig",
+			wantWorking: false,
+		},
+		{
+			name:        "helm release running an action is working",
+			conditions:  hrBusyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			want:        ReadinessPending,
+			wantMessage: "Running 'upgrade' action",
+			wantWorking: true,
+		},
+		{
 			name:        "ready of an older generation",
 			generation:  2,
 			conditions:  []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
 			want:        ReadinessPending,
 			wantMessage: "Waiting for Flux to reconcile the latest HelmRelease changes",
+			wantWorking: true,
 		},
 		{
 			name:       "stalled of an older generation",
@@ -770,6 +826,7 @@ func TestProvisionerReady(t *testing.T) {
 			},
 			want:        ReadinessPending,
 			wantMessage: "Waiting for Flux to reconcile the latest HelmRelease changes",
+			wantWorking: true,
 		},
 		{
 			name:        "ready for the previous chart",
@@ -778,6 +835,7 @@ func TestProvisionerReady(t *testing.T) {
 			ociRevision: currentRevision,
 			want:        ReadinessPending,
 			wantMessage: "Waiting for Flux to apply the current chart",
+			wantWorking: true,
 		},
 		{
 			name:        "stalled on the previous chart carries the Ready message",
@@ -786,6 +844,7 @@ func TestProvisionerReady(t *testing.T) {
 			ociRevision: currentRevision,
 			want:        ReadinessPending,
 			wantMessage: "Waiting for Flux to apply the current chart: install failed",
+			wantWorking: true,
 		},
 		{
 			name:        "stalled before any attempt",
@@ -809,6 +868,7 @@ func TestProvisionerReady(t *testing.T) {
 			ociRevision: "latest@" + currentDigest,
 			want:        ReadinessPending,
 			wantMessage: "Waiting for Flux to apply the current chart",
+			wantWorking: true,
 		},
 		{
 			name:        "stalled without an artifact keeps the verdict",
@@ -823,6 +883,7 @@ func TestProvisionerReady(t *testing.T) {
 			noOCIRepo:   true,
 			want:        ReadinessPending,
 			wantMessage: "Waiting for the OCIRepository to be created",
+			wantWorking: true,
 		},
 		{
 			name:        "ready for the artifact of an OCIRepository of an older generation",
@@ -833,6 +894,7 @@ func TestProvisionerReady(t *testing.T) {
 			ociConds:    []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
 			want:        ReadinessPending,
 			wantMessage: "Waiting for Flux to reconcile the latest OCIRepository changes",
+			wantWorking: true,
 		},
 		{
 			name:        "OCIRepository without conditions",
@@ -840,15 +902,31 @@ func TestProvisionerReady(t *testing.T) {
 			ociConds:    []metav1.Condition{},
 			want:        ReadinessPending,
 			wantMessage: "OCIRepository has not reported readiness yet",
+			wantWorking: true,
 		},
 		{
-			name:        "OCIRepository not ready carries its message",
+			// A typo'd chart version: source-controller can't fetch the tag and keeps Reconciling=True.
+			name:        "OCIRepository fetch failure keeps reconciling but is not working",
 			conditions:  readyConditions,
 			hrDigest:    currentDigest,
 			ociRevision: currentRevision,
-			ociConds:    []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Message: "pull failed"}},
+			ociConds:    ociFetchFailedConditions,
 			want:        ReadinessPending,
-			wantMessage: "pull failed",
+			wantMessage: "tag not found",
+			wantWorking: false,
+		},
+		{
+			name:        "OCIRepository running an action is working",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			ociConds: []metav1.Condition{
+				{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: fluxmeta.ProgressingReason, Message: "building artifact"},
+				{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason},
+			},
+			want:        ReadinessPending,
+			wantMessage: "building artifact",
+			wantWorking: true,
 		},
 		{
 			name:        "stalled OCIRepository",
@@ -891,7 +969,7 @@ func TestProvisionerReady(t *testing.T) {
 				TenantNamespace: testTenantNS,
 			})
 
-			got, message, err := p.Ready(context.Background())
+			got, message, working, err := p.Ready(context.Background())
 			if err != nil {
 				t.Fatalf("Ready: %v", err)
 			}
@@ -900,6 +978,9 @@ func TestProvisionerReady(t *testing.T) {
 			}
 			if message != tc.wantMessage {
 				t.Errorf("message: got %q, want %q", message, tc.wantMessage)
+			}
+			if working != tc.wantWorking {
+				t.Errorf("working: got %v, want %v", working, tc.wantWorking)
 			}
 		})
 	}

@@ -57,8 +57,15 @@ const (
 	reasonTerminating               = "Terminating"
 
 	// requeueInterval is how long to wait before re-checking asynchronous
-	// progress (e.g. namespace teardown or blocked deletion).
+	// progress (e.g. namespace teardown or blocked deletion). It is also how long
+	// to wait before checking the managed resources again while Flux is still
+	// working on them; their status changes don't trigger a reconcile.
 	requeueInterval = 10 * time.Second
+	// failedCheckInterval replaces requeueInterval once the not-ready managed resource has failed on its
+	// current generation without stalling (Ready=False), e.g. a missing chart tag or a pull-secret error. Flux
+	// keeps retrying those with backoff but can't fix them by itself, so polling every 10s only adds load.
+	// 30s mirrors helm-controller's --requeue-dependency.
+	failedCheckInterval = 30 * time.Second
 )
 
 // ArgoCDReconciler reconciles an ArgoCD object by provisioning ArgoCD onto the
@@ -119,13 +126,13 @@ func (r *ArgoCDReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.
 		return ctrl.Result{}, err
 	}
 
-	readiness, message, err := provisioner.Ready(ctx)
+	readiness, message, working, err := provisioner.Ready(ctx)
 	if err != nil {
 		log.Error(err, "failed to check readiness")
 		argocd.StatusFailed(obj, reasonReadinessCheckFailed, err.Error())
 		return ctrl.Result{}, err
 	}
-	if result, waiting := waitForInstall(obj, readiness, message); waiting {
+	if result, waiting := waitForInstall(obj, readiness, message, working); waiting {
 		return result, nil
 	}
 
@@ -143,8 +150,9 @@ func (r *ArgoCDReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1alpha1.
 }
 
 // waitForInstall sets the status of the ArgoCD object while its OCIRepository or HelmRelease isn't ready and reports
-// whether CreateOrUpdate has to stop here, with the result to return.
-func waitForInstall(obj *apiv1alpha1.ArgoCD, readiness argocd.Readiness, message string) (ctrl.Result, bool) {
+// whether CreateOrUpdate has to stop here, with the result to return. working reports whether Flux is still busy with a
+// Pending resource, as opposed to it having failed on its current generation.
+func waitForInstall(obj *apiv1alpha1.ArgoCD, readiness argocd.Readiness, message string, working bool) (ctrl.Result, bool) {
 	switch readiness {
 	case argocd.ReadinessStalled:
 		// Flux has stopped retrying, so polling won't change anything. A spec change of the ArgoCD
@@ -153,7 +161,12 @@ func waitForInstall(obj *apiv1alpha1.ArgoCD, readiness argocd.Readiness, message
 		return ctrl.Result{}, true
 	case argocd.ReadinessPending:
 		serviceprovider.StatusProgressing(obj, reasonReconciling, message)
-		return ctrl.Result{RequeueAfter: requeueInterval}, true
+		// Poll quickly only while Flux is busy with the current generation. A resource that failed
+		// without stalling waits for a fix or for Flux's next retry, so back off.
+		if working {
+			return ctrl.Result{RequeueAfter: requeueInterval}, true
+		}
+		return ctrl.Result{RequeueAfter: failedCheckInterval}, true
 	default:
 		return ctrl.Result{}, false
 	}

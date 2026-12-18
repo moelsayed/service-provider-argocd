@@ -29,9 +29,13 @@ import (
 )
 
 func TestWaitForInstall(t *testing.T) {
+	if failedCheckInterval <= requeueInterval {
+		t.Fatalf("failedCheckInterval (%v) must be longer than requeueInterval (%v)", failedCheckInterval, requeueInterval)
+	}
 	tests := []struct {
 		name             string
 		readiness        argocd.Readiness
+		working          bool
 		wantWaiting      bool
 		wantRequeueAfter time.Duration
 		wantReason       string
@@ -41,10 +45,20 @@ func TestWaitForInstall(t *testing.T) {
 			readiness: argocd.ReadinessReady,
 		},
 		{
-			name:             "pending requeues",
+			name:             "pending while working requeues fast",
 			readiness:        argocd.ReadinessPending,
+			working:          true,
 			wantWaiting:      true,
 			wantRequeueAfter: requeueInterval,
+			wantReason:       reasonReconciling,
+		},
+		{
+			// Flux failed the current generation without stalling; polling every 10s won't fix it, so back off.
+			name:             "pending failure backs off",
+			readiness:        argocd.ReadinessPending,
+			working:          false,
+			wantWaiting:      true,
+			wantRequeueAfter: failedCheckInterval,
 			wantReason:       reasonReconciling,
 		},
 		{
@@ -57,7 +71,7 @@ func TestWaitForInstall(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := &apiv1alpha1.ArgoCD{}
-			result, waiting := waitForInstall(obj, tc.readiness, "message")
+			result, waiting := waitForInstall(obj, tc.readiness, "message", tc.working)
 			if waiting != tc.wantWaiting {
 				t.Fatalf("waiting: got %v, want %v", waiting, tc.wantWaiting)
 			}

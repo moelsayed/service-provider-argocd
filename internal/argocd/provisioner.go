@@ -205,7 +205,8 @@ func (p *Provisioner) removeReloaderResources(ctx context.Context) error {
 type Readiness string
 
 const (
-	// ReadinessPending means Flux is still working on the HelmRelease.
+	// ReadinessPending means the OCIRepository or the HelmRelease isn't ready yet: Flux is still working on
+	// it, or it failed on its current generation without stalling and Flux retries it with backoff.
 	ReadinessPending Readiness = "Pending"
 	// ReadinessReady means ArgoCD has been installed on the MCP for the current spec.
 	ReadinessReady Readiness = "Ready"
@@ -225,42 +226,51 @@ const (
 // itself belongs to the previous spec until source-controller has reconciled
 // the current generation (right after Install set a new tag), so the
 // HelmRelease only counts once the OCIRepository is ready.
-func (p *Provisioner) Ready(ctx context.Context) (Readiness, string, error) {
+//
+// The returned working bool reports whether Flux is still busy with a Pending
+// resource, as opposed to it having failed on its current generation without
+// stalling. The reconciler polls fast while working and backs off otherwise.
+func (p *Provisioner) Ready(ctx context.Context) (Readiness, string, bool, error) {
 	hr := &helmv2.HelmRelease{}
 	key := client.ObjectKey{Name: helmReleaseName, Namespace: p.tenantNamespace}
 	if err := p.platformClient.Get(ctx, key, hr); err != nil {
-		return ReadinessPending, "", fmt.Errorf("getting HelmRelease: %w", err)
+		return ReadinessPending, "", false, fmt.Errorf("getting HelmRelease: %w", err)
 	}
 
 	repo := &sourcev1.OCIRepository{}
 	err := p.platformClient.Get(ctx, client.ObjectKey{Name: ociRepositoryName, Namespace: p.tenantNamespace}, repo)
 	if apierrors.IsNotFound(err) {
 		// Install creates it on every reconcile, so this only happens if it was deleted since Install applied it.
-		return ReadinessPending, "Waiting for the OCIRepository to be created", nil
+		// Install recreates it on the next reconcile, so treat it as working.
+		return ReadinessPending, "Waiting for the OCIRepository to be created", true, nil
 	}
 	if err != nil {
-		return ReadinessPending, "", fmt.Errorf("getting OCIRepository: %w", err)
+		return ReadinessPending, "", false, fmt.Errorf("getting OCIRepository: %w", err)
 	}
-	if readiness, message := fluxReadiness(repo, "OCIRepository"); readiness != ReadinessReady {
-		return readiness, message, nil
+	if readiness, message, working := fluxReadiness(repo, "OCIRepository"); readiness != ReadinessReady {
+		return readiness, message, working, nil
 	}
 
-	readiness, message := helmReleaseReadiness(hr, repo)
-	return readiness, message, nil
+	readiness, message, working := helmReleaseReadiness(hr, repo)
+	return readiness, message, working, nil
 }
 
 // helmReleaseReadiness resolves the HelmRelease's readiness, accounting for the
 // chart-version catch-up described on Ready: a Ready or Stalled condition can
 // still belong to the previous chart until helm-controller has attempted the
-// OCIRepository's current artifact.
-func helmReleaseReadiness(hr *helmv2.HelmRelease, repo *sourcev1.OCIRepository) (Readiness, string) {
-	readiness, message := fluxReadiness(hr, "HelmRelease")
+// OCIRepository's current artifact. working is as for fluxReadiness, and also
+// true while a Ready or Stalled verdict belongs to the previous chart. A
+// Ready=False with the previous chart's digest stays not working: helm-controller
+// records the digest only after values, chart and kubeconfig succeed, so it may
+// be a failure on the current chart.
+func helmReleaseReadiness(hr *helmv2.HelmRelease, repo *sourcev1.OCIRepository) (Readiness, string, bool) {
+	readiness, message, working := fluxReadiness(hr, "HelmRelease")
 	if readiness == ReadinessPending {
-		return readiness, message
+		return readiness, message, working
 	}
 	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
 	if readiness == ReadinessStalled && hr.Status.LastAttemptedRevisionDigest == "" {
-		return readiness, message
+		return readiness, message, false
 	}
 	// Without an artifact there is nothing newer to catch up to, so the HelmRelease's own state stands.
 	if repo.Status.Artifact != nil && !attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, repo.Status.Artifact.Revision) {
@@ -269,27 +279,34 @@ func helmReleaseReadiness(hr *helmv2.HelmRelease, repo *sourcev1.OCIRepository) 
 		if ready := conditions.Get(hr, fluxmeta.ReadyCondition); ready != nil && ready.Status == metav1.ConditionFalse && ready.Message != "" {
 			msg += ": " + ready.Message
 		}
-		return ReadinessPending, msg
+		// The verdict belongs to an older chart; Flux still has to apply the current one, so it is working.
+		return ReadinessPending, msg, true
 	}
-	return readiness, message
+	// Ready or Stalled for the current chart: Flux has reached a verdict on it.
+	return readiness, message, false
 }
 
-// fluxReadiness maps a Flux object's conditions to a Readiness. Flux stamps the
-// generation it reconciled on each condition, so a Ready condition of an older
-// generation belongs to the previous spec and counts as pending.
-func fluxReadiness(obj conditions.Getter, kind string) (Readiness, string) {
+// fluxReadiness maps a Flux object's conditions to a Readiness, a message, and whether Flux is still
+// actively working on the current generation. Flux stamps the generation it reconciled on each condition,
+// so a Ready condition of an older generation belongs to the previous spec and counts as pending. working
+// is true while Flux hasn't reached a verdict on the current generation: no Ready condition, a stale
+// observedGeneration, or Ready=Unknown (helm-controller and source-controller set Unknown while they run
+// an action). Ready=False for the current generation is a failure, so the reconciler backs off for it.
+func fluxReadiness(obj conditions.Getter, kind string) (Readiness, string, bool) {
 	ready := conditions.Get(obj, fluxmeta.ReadyCondition)
 	switch {
 	case ready == nil:
-		return ReadinessPending, kind + " has not reported readiness yet"
+		return ReadinessPending, kind + " has not reported readiness yet", true
 	case ready.ObservedGeneration != obj.GetGeneration():
-		return ReadinessPending, "Waiting for Flux to reconcile the latest " + kind + " changes"
+		return ReadinessPending, "Waiting for Flux to reconcile the latest " + kind + " changes", true
 	case ready.Status == metav1.ConditionTrue:
-		return ReadinessReady, ready.Message
+		return ReadinessReady, ready.Message, false
 	case conditions.IsStalled(obj):
-		return ReadinessStalled, conditions.GetMessage(obj, fluxmeta.StalledCondition)
+		return ReadinessStalled, conditions.GetMessage(obj, fluxmeta.StalledCondition), false
 	default:
-		return ReadinessPending, ready.Message
+		// Ready=False or Unknown for the current generation, not stalled. Only Unknown means Flux is busy.
+		// Reconciling=True can't tell busy from failed: Flux keeps it after a failed reconcile until one succeeds.
+		return ReadinessPending, ready.Message, ready.Status == metav1.ConditionUnknown
 	}
 }
 
